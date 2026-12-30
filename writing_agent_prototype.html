@@ -596,7 +596,7 @@
 
     <main class="main">
       <div id="unsavedWarning" class="unsaved-warning" hidden>
-        ⚠️ 저장되지 않은 문서입니다. 불러올 때마다 <strong>새로운 대화</strong>로 시작합니다. 반드시 저장하고 불러와주세요.
+        ℹ️ 저장되지 않은 문서입니다. 대화와 본문은 이 탭에서만 임시로 유지됩니다. <strong>docId</strong>나 문서 이름을 지정하면 문서별로 저장됩니다.
       </div>
 
       <section class="pages-context-card">
@@ -677,12 +677,14 @@
 
       // 전역 설정 (테마, 설정집, 웹훅, 키, 모드)
       const SETTINGS_KEY = "writing_agent_simple_proto_v1";
-      // 문서별 데이터 ({ pagesText, messages }) — 문서명으로 분리 저장
+      // 문서별 데이터 ({ pagesText, messages }) — 고유 docId로 분리 저장
       const DOC_KEY_PREFIX = "writing_agent_doc_v2::";
-      // 마지막으로 연 문서명 (다른 문서로 열 때 팝업 판단용)
+      // 마지막으로 연 docId (다른 문서로 열 때 새 창 판단용)
       const LAST_DOC_KEY = "writing_agent_last_doc_v2";
       const CONTEXT_URL = "/.pages_context.txt";
       const CONTEXT_DOC_URL = "/.pages_context_doc.txt";
+      // 본문 파일이 속한 docId (단축어가 함께 기록)
+      const CONTEXT_DOC_ID_URL = "/.pages_context_docid.txt";
 
       const MODES = ["dialogue", "question", "research"];
       const MODE_LABEL = {
@@ -698,8 +700,13 @@
       const MAX_MANUSCRIPT = 15000;
 
       const params = new URLSearchParams(window.location.search);
-      // 저장되지 않은 문서(빈 이름, '무제', '제목 없는 문서')는 "" 으로 유지
+      // 문서 구분 기준은 고유 docId. 없거나 빈 값이면 저장되지 않은 문서("")
+      const docId = normalizeDocId(params.get("docId"));
+      // 표시용 문서 이름 (저장 키로는 쓰지 않음)
       const docName = normalizeDocName(params.get("doc"));
+      // 저장 키 기준: docId 우선, 없으면 정규화된 docName. 둘 다 없을 때만 미저장 문서
+      const storageKey = docId || docName;
+      const hasDoc = Boolean(storageKey);
       const fromFile = params.get("fromFile") === "1";
       const newPopup = params.get("newPopup") === "1";
       const isAutoStartPopup = params.get("autostart") === "1";
@@ -714,6 +721,8 @@
       let doc = { pagesText: "", messages: [] };
       let contextStatusText = "";
       let busy = false;
+      // 단축어 호출을 새 창으로 넘긴 경우 이 창은 문서를 읽거나 저장하지 않음
+      let handedOff = false;
 
       function normalizeName(s) {
         return String(s || "").normalize("NFC").trim();
@@ -722,6 +731,10 @@
       function normalizeDocName(s) {
         const n = normalizeName(s);
         return (n === "" || n === "무제" || n === "제목 없는 문서") ? "" : n;
+      }
+
+      function normalizeDocId(s) {
+        return normalizeName(s);
       }
 
       function normalizePagesText(raw) {
@@ -751,11 +764,11 @@
         } catch (e) {}
       }
 
-      function loadDoc(name) {
-        // 저장되지 않은 문서는 저장된 대화를 불러오지 않고 항상 새로 시작
-        if (!name) return { pagesText: "", messages: [] };
+      function loadDoc(key) {
+        // 미저장 문서는 저장된 대화를 불러오지 않고 항상 빈 상태로 시작 (창 메모리만 사용)
+        if (!key) return { pagesText: "", messages: [] };
         try {
-          const saved = localStorage.getItem(DOC_KEY_PREFIX + name);
+          const saved = localStorage.getItem(DOC_KEY_PREFIX + key);
           if (saved) {
             const parsed = JSON.parse(saved);
             return {
@@ -770,10 +783,12 @@
       }
 
       function saveDoc() {
-        // 저장되지 않은 문서는 localStorage에 남기지 않음
-        if (!docName) return;
+        // 새 창으로 넘긴 창은 아무것도 저장하지 않음
+        if (handedOff) return;
+        // 미저장 문서는 어디에도 저장하지 않고 창 메모리에만 둔다
+        if (!storageKey) return;
         try {
-          localStorage.setItem(DOC_KEY_PREFIX + docName, JSON.stringify(doc));
+          localStorage.setItem(DOC_KEY_PREFIX + storageKey, JSON.stringify(doc));
         } catch (e) {}
       }
 
@@ -1021,7 +1036,9 @@ ${modeGuide}`;
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               mode: mode,
-              doc_name: docName,
+              doc_id: docId || null,
+              doc_name: docName || "무제",
+              is_unsaved: !hasDoc,
               recent_text: doc.pagesText,
               latest_tail: latestTail,
               lorebook: settings.lorebook,
@@ -1069,7 +1086,7 @@ ${modeGuide}`;
       }
 
       async function sendMessage(userText = "", showUserMsg = false) {
-        if (busy) return;
+        if (busy || handedOff) return;
         if (!doc.pagesText) {
           contextStatusText = "본문이 없어 응답할 수 없습니다";
           renderContext();
@@ -1135,23 +1152,28 @@ ${modeGuide}`;
         contextStatusText = "파일에서 불러오는 중...";
         renderContext();
         try {
-          const [bodyRes, docRes] = await Promise.all([
+          const [bodyRes, docRes, idRes] = await Promise.all([
             fetch(CONTEXT_URL, { cache: "no-store" }),
-            fetch(CONTEXT_DOC_URL, { cache: "no-store" }).catch(() => null)
+            fetch(CONTEXT_DOC_URL, { cache: "no-store" }).catch(() => null),
+            fetch(CONTEXT_DOC_ID_URL, { cache: "no-store" }).catch(() => null)
           ]);
           if (!bodyRes.ok) throw new Error(`본문 파일 응답 오류 (${bodyRes.status})`);
 
-          // 파일이 다른 문서의 본문이면 현재 문서 데이터를 덮어쓰지 않는다
+          // 비교 순서: .pages_context_docid.txt -> .pages_context_doc.txt
+          // 둘 다 없으면 기존 본문/대화를 덮어쓰지 않고 유지한다.
+          const fileDocId = idRes && idRes.ok ? normalizeDocId(await idRes.text()) : "";
           const fileDoc = docRes && docRes.ok ? normalizeName(await docRes.text()) : "";
-          if (fileDoc && fileDoc !== docName) {
-            contextStatusText = `다른 문서(${fileDoc})의 본문이라 적용하지 않음`;
+          // 기존 저장 문서 보호: 파일이 명시한 docId가 현재 docId와 다르고 둘 다 값이 있을 때만 차단.
+          // 그 외(무제/미저장, 식별 파일 없음)는 본문을 읽어 반영한다.
+          if (fileDocId && docId && fileDocId !== docId) {
+            contextStatusText = `다른 문서(${fileDocId})의 본문이라 적용하지 않음`;
           } else {
             const body = normalizePagesText(await bodyRes.text());
             if (body) {
               doc.pagesText = body;
               saveDoc();
             }
-            contextStatusText = "Pages 파일에서 읽음";
+            contextStatusText = body ? "Pages 파일에서 읽음" : "본문 파일이 비어 있음";
           }
         } catch (err) {
           contextStatusText = `파일 읽기 실패 (저장된 본문 사용): ${err.message}`;
@@ -1160,54 +1182,98 @@ ${modeGuide}`;
       }
 
       // ---------- 팝업 판단 ----------
-      // 다른 문서로 열거나 newPopup=1일 때만 새 팝업(window.open)을 띄우고,
-      // 팝업에서는 새 질문을 자동 시작한다. 같은 문서면 기존 대화를 이어간다.
-      function decideAutoStart() {
-        // 저장되지 않은 문서: 호출할 때마다 새 팝업창에서 새 대화로 시작
-        if (!docName) {
-          if (isAutoStartPopup) return true;
-          if (window.opener) return false;
-          const unsavedUrl = new URL(window.location.href);
-          unsavedUrl.searchParams.set("autostart", "1");
-          unsavedUrl.searchParams.set("newPopup", "0");
-          const unsavedPopup = window.open(unsavedUrl.toString(), "_blank", "width=860,height=760");
-          return !unsavedPopup;
-        }
-
-        let lastDoc = null;
-        try {
-          lastDoc = localStorage.getItem(LAST_DOC_KEY);
-        } catch (e) {}
-        const isOtherDoc = lastDoc !== null && lastDoc !== docName;
-        try {
-          localStorage.setItem(LAST_DOC_KEY, docName);
-        } catch (e) {}
-
-        if (isAutoStartPopup) return true;   // 이미 자동 시작용으로 열린 팝업
-        if (window.opener) return false;      // 팝업에서 다시 팝업을 만들지 않음
-        // 팝업을 띄우지 않는 단축어 호출은 현재 창에서 바로 AI 질문을 시작
-        if (!newPopup && !isOtherDoc) return fromFile;
-
+      // 반환값:
+      //  autoStart — 이 창에서 AI 자동 질문을 시작할지
+      //  handoff   — 단축어 호출을 새 창/탭으로 넘겼는지 (이 창은 문서를 건드리지 않음)
+      function openAutoStartWindow(extra = {}) {
         const url = new URL(window.location.href);
         url.searchParams.set("autostart", "1");
         url.searchParams.set("newPopup", "0");
-        const popup = window.open(url.toString(), "_blank", "width=860,height=760");
-        // 팝업이 차단되면 현재 창에서 대신 자동 시작
-        return !popup;
+        for (const [k, v] of Object.entries(extra)) url.searchParams.set(k, v);
+        return window.open(url.toString(), "_blank", "width=860,height=760");
+      }
+
+      // 미저장 문서 세션마다 고유 ID (저장하지 않고 URL로만 전달)
+      function makeUnsavedSessionId() {
+        if (window.crypto && typeof window.crypto.randomUUID === "function") {
+          return window.crypto.randomUUID();
+        }
+        return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      }
+
+      function rememberLastDoc() {
+        // 미저장 문서는 마지막 문서 기록에 남기지 않음
+        if (!storageKey) return;
+        try {
+          localStorage.setItem(LAST_DOC_KEY, storageKey);
+        } catch (e) {}
+      }
+
+      function decideAutoStart() {
+        // 이미 자동 시작용으로 열린 팝업
+        if (isAutoStartPopup) {
+          rememberLastDoc();
+          return { autoStart: true, handoff: false };
+        }
+        // 팝업에서 다시 팝업을 만들지 않음
+        if (window.opener) return { autoStart: false, handoff: false };
+
+        // 미저장 문서(docId·docName 모두 없음): 호출마다 새 창에서 독립 세션으로 실행.
+        // 원본 창은 handoff 처리해 아무것도 읽거나 저장하지 않는다.
+        if (!hasDoc) {
+          if (!fromFile && !newPopup) return { autoStart: false, handoff: false };
+          const popup = openAutoStartWindow({
+            unsavedSession: makeUnsavedSessionId(),
+            fresh: "1"
+          });
+          if (popup) return { autoStart: false, handoff: true };
+          // 팝업 차단: 현재 창에서 빈 상태로 시작 (이 창 메모리에는 이전 미저장 대화가 없음)
+          return { autoStart: true, handoff: false };
+        }
+
+        let lastKey = null;
+        try {
+          lastKey = localStorage.getItem(LAST_DOC_KEY);
+        } catch (e) {}
+        const isOtherDoc = lastKey !== null && lastKey !== storageKey;
+
+        // 새 창을 띄울 조건: newPopup=1, 또는 단축어(fromFile=1)이면서 직전과 다른 문서
+        if (newPopup || (fromFile && isOtherDoc)) {
+          const popup = openAutoStartWindow();
+          // 단축어: 새 창이 열렸으면 이 창은 섞이지 않도록 넘기고, LAST_DOC은 새 창이 기록
+          if (popup && fromFile) return { autoStart: false, handoff: true };
+          // 팝업이 차단되었거나 팝업 대상이 아니면 현재 창에서 이어감
+          rememberLastDoc();
+          return { autoStart: !popup, handoff: false };
+        }
+
+        // 같은 문서: 기존 대화를 이어가고, 단축어면 현재 창에서 바로 자동 시작
+        rememberLastDoc();
+        return { autoStart: fromFile, handoff: false };
       }
 
       async function init() {
         loadSettings();
-        doc = loadDoc(docName);
-
         applyTheme(settings.theme);
         updateEngineTag();
         // 단축어(fromFile)로 열 때는 저장된 대화 유무와 관계없이 항상 대화 모드로 시작
         setMode(fromFile ? "dialogue" : settings.mode);
 
-        const autoStartNow = decideAutoStart();
+        const { autoStart, handoff } = decideAutoStart();
 
-        document.getElementById("unsavedWarning").hidden = Boolean(docName);
+        if (handoff) {
+          // 새 창으로 넘긴 경우: 이 창은 어떤 문서 데이터도 읽거나 저장하지 않음
+          handedOff = true;
+          doc = { pagesText: "", messages: [] };
+          contextStatusText = "새 창/탭에서 열었습니다 (이 창은 사용하지 않음)";
+          document.getElementById("unsavedWarning").hidden = hasDoc;
+          renderContext();
+          renderMessages();
+          return;
+        }
+
+        doc = loadDoc(storageKey);
+        document.getElementById("unsavedWarning").hidden = hasDoc;
         renderContext();
         renderMessages();
 
@@ -1215,7 +1281,7 @@ ${modeGuide}`;
           await loadFromFile();
         }
 
-        if (autoStartNow) {
+        if (autoStart) {
           sendMessage("", false);
         }
       }
